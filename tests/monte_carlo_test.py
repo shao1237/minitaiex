@@ -83,17 +83,32 @@ def run_stress_test_for_period(df_sub: pd.DataFrame, period_label: str, bt: Intr
     print(f"   - 單筆極端值   : 最大單筆獲利 {trades.max():+,.0f} TWD | 最大單筆虧損 {trades.min():+,.0f} TWD")
     print(f"   - 平均獲利/虧損: 平均獲利 {stats['avg_win']:+,.0f} TWD | 平均虧損 {stats['avg_loss']:+,.0f} TWD")
 
+    # 3. 肥尾集中度與最長連虧統計
+    sorted_desc = np.sort(trades)[::-1]
+    total_net = float(trades.sum())
+    top10_sum = float(sorted_desc[:10].sum()) if n_trades >= 10 else total_net
+    top10_share = (top10_sum / total_net * 100.0) if total_net != 0 else 0.0
+    max_streak = 0
+    cur_streak = 0
+    for p in trades:
+        if p <= 0:
+            cur_streak += 1
+            max_streak = max(max_streak, cur_streak)
+        else:
+            cur_streak = 0
+
     print(f"\n📊 [檢定 1] Bootstrap 單筆重抽樣檢定 (10,000 次取後放回)：")
     print(f"   - 獲利機率 (Return > 0%) : {prob_positive:.2f}%")
     print(f"   - 報酬率中位數 (50%ile)  : {ci_50:+.2f}%")
     print(f"   - 95% 信賴區間 (2.5%~97.5%): [{ci_2_5:+.2f}%, {ci_97_5:+.2f}%]")
     print(f"   - 最差 5% 報酬下界 (5%ile) : {ci_5_0:+.2f}%")
+    print(f"   - 肥尾結構揭露             : 前 10 筆交易貢獻 {top10_sum:+,.0f} TWD ({top10_share:.1f}% 淨利) | 最長連虧 {max_streak} 筆")
     if ci_2_5 > 0:
-        print(f"   ✅ 完美通過！連 95% CI 下界 ({ci_2_5:+.2f}%) 都大於 0，證明獲利極度紮實，完全不靠單筆運氣！")
+        print(f"   ✅ 通過 95% CI 下界檢定 ({ci_2_5:+.2f}% > 0)，但仍具趨勢追蹤典型肥尾集中度，切勿啟用連虧停機。")
     elif ci_5_0 > 0:
-        print(f"   ✅ 通過檢定！最差 5% 下界 ({ci_5_0:+.2f}%) 大於 0，具備統計穩健性！")
+        print(f"   ✅ 通過 5% 下界檢定 ({ci_5_0:+.2f}% > 0)，具備統計穩健性，但仍具肥尾依賴特性。")
     else:
-        print(f"   ⚠️ 未通過嚴格下界：最差 5% 下界 ({ci_5_0:+.2f}%) 小於 0，仍有部分厚尾依賴。")
+        print(f"   ⚠️ 未通過嚴格下界：最差 5% 下界 ({ci_5_0:+.2f}%) 小於 0，仍有顯著厚尾依賴。")
 
     print(f"\n📊 [檢定 2] MCPT 蒙地卡羅順序洗牌檢定 (10,000 次打亂順序)：")
     print(f"   - 原始策略 MDD         : {original_mdd:.2f}%")

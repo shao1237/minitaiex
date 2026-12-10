@@ -807,17 +807,20 @@ STRATEGIES = {
 
 
 def swing_keltner_hybrid(df: pd.DataFrame, swing_len: int = 5, ema_len: int = 60,
-                         atr_mult: float = 2.0) -> pd.Series:
+                         atr_mult: float = 2.0, initial_signal: int = 0) -> pd.Series:
     """
-    💎 Swing High Low (Causal) + Keltner Channel 雙強結合策略
+    💎 Swing High Low (Causal) + Keltner Channel 雙強結合策略（舊版，已被 keltner_pure 取代）
     - 100% 消除未來函數：於第 i 根 K 棒僅確認 i - swing_len 是否為 [i - 2*swing_len, i] 視窗極值
     - 雙重突破確認：收盤同時突破 Keltner 上軌與前波確認 Swing High 做多；同時跌破下軌與 Swing Low 做空
     - 跨日夜盤波段週期：ema_len=60 (5小時趨勢中軸), atr_mult=2.0, swing_len=5
+    - 支援 initial_signal 種子化，避免實盤有限暖機視窗截斷造成狀態重置
     """
     high = df["High"].to_numpy()
     low = df["Low"].to_numpy()
     close = df["Close"].to_numpy()
     n = len(df)
+    if n == 0:
+        return pd.Series([], dtype=int, index=df.index)
 
     win = 2 * swing_len + 1
     roll_max = pd.Series(high).rolling(win).max().to_numpy()
@@ -847,7 +850,8 @@ def swing_keltner_hybrid(df: pd.DataFrame, swing_len: int = 5, ema_len: int = 60
     upper = ema_val + atr_mult * atr_val
     lower = ema_val - atr_mult * atr_val
 
-    sig = np.zeros(n, dtype=int)
+    seed = int(initial_signal) if initial_signal in (-1, 0, 1) else 0
+    sig = np.full(n, seed, dtype=int)
     start_idx = max(ema_len, win)
     for i in range(start_idx, n):
         sh, sl = last_sh[i], last_sl[i]
@@ -864,5 +868,62 @@ def swing_keltner_hybrid(df: pd.DataFrame, swing_len: int = 5, ema_len: int = 60
     return pd.Series(sig, index=df.index)
 
 
+def keltner_pure(df: pd.DataFrame, ema_len: int = 20, atr_mult: float = 2.0,
+                 long_only: bool = False, initial_signal: int = 0) -> pd.Series:
+    """
+    📈 純因果 Keltner Channel 趨勢突破策略（預設設計給 60 分 K 含夜盤）
+    - 收盤突破 Keltner 上軌 (EMA + atr_mult * ATR) → 做多 (1)
+    - 收盤跌破 Keltner 下軌 (EMA - atr_mult * ATR) → 做空 (-1) 或平倉空手 (long_only=True 時為 0)
+    - 其餘時間維持前一期狀態（State Machine Latch），並支援 initial_signal 種子化避免有限視窗失真
+    """
+    n = len(df)
+    if n == 0:
+        return pd.Series([], dtype=int, index=df.index)
+
+    high = df["High"].to_numpy()
+    low = df["Low"].to_numpy()
+    close = df["Close"].to_numpy()
+
+    ema_val = df["Close"].ewm(span=ema_len, adjust=False).mean().to_numpy()
+    prev_c = np.empty_like(close)
+    prev_c[0] = close[0]
+    prev_c[1:] = close[:-1]
+    tr = np.maximum(high - low, np.maximum(np.abs(high - prev_c), np.abs(low - prev_c)))
+    atr_val = pd.Series(tr).rolling(ema_len, min_periods=1).mean().to_numpy()
+
+    upper = ema_val + atr_mult * atr_val
+    lower = ema_val - atr_mult * atr_val
+
+    seed = 1 if initial_signal > 0 else (0 if long_only else (-1 if initial_signal < 0 else 0))
+    sig = np.full(n, seed, dtype=int)
+
+    for i in range(ema_len, n):
+        if np.isnan(upper[i]) or np.isnan(lower[i]):
+            sig[i] = sig[i - 1]
+            continue
+        if close[i] > upper[i]:
+            sig[i] = 1
+        elif close[i] < lower[i]:
+            sig[i] = 0 if long_only else -1
+        else:
+            sig[i] = sig[i - 1]
+
+    return pd.Series(sig, index=df.index)
+
+
+def keltner_pure_long_only(df: pd.DataFrame, ema_len: int = 20, atr_mult: float = 2.0,
+                           initial_signal: int = 0) -> pd.Series:
+    """純因果 Keltner Channel 純多頭版本（跌破下軌平倉空手）。"""
+    return keltner_pure(
+        df,
+        ema_len=ema_len,
+        atr_mult=atr_mult,
+        long_only=True,
+        initial_signal=initial_signal,
+    )
+
+
 STRATEGIES["💎 Swing + Keltner Hybrid (Causal)"] = swing_keltner_hybrid
+STRATEGIES["📈 Keltner Pure (60m L/S)"] = keltner_pure
+STRATEGIES["📈 Keltner Pure (60m Long-Only)"] = keltner_pure_long_only
 

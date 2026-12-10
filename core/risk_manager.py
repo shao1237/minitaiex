@@ -5,7 +5,7 @@
 """
 import json
 import os
-from datetime import datetime, date
+from datetime import datetime, date, time as dt_time
 from typing import Dict, List
 import config
 from core import notifier
@@ -16,15 +16,35 @@ class RiskManager:
     風控模組
 
     功能：
-    1. 每日最大虧損限制
-    2. 連續虧損次數限制
-    3. 交易時段管控
-    4. 部位上限控制
+    1. 日盤與夜盤交易時段管控（支援跨午夜夜盤 15:00 ~ 次日 05:00）
+    2. 每日虧損與連虧次數追蹤（預設對肥尾趨勢追蹤僅告警不自動停機，可透過旗標開啟熔斷）
+    3. 部位上限控制（開倉受風控約束，但平倉訊號永遠不被攔截）
 
-    所有風控觸發都會透過 Telegram 通知。
+    觸發停機時透過 Telegram 通知。
     """
 
-    def __init__(self):
+    def __init__(
+        self,
+        allow_night_session: bool = None,
+        enable_consecutive_loss_halt: bool = None,
+        enable_daily_loss_halt: bool = None,
+    ):
+        self.allow_night_session = (
+            getattr(config, "ALLOW_NIGHT_SESSION", True)
+            if allow_night_session is None
+            else allow_night_session
+        )
+        self.enable_consecutive_loss_halt = (
+            getattr(config, "ENABLE_CONSECUTIVE_LOSS_HALT", False)
+            if enable_consecutive_loss_halt is None
+            else enable_consecutive_loss_halt
+        )
+        self.enable_daily_loss_halt = (
+            getattr(config, "ENABLE_DAILY_LOSS_HALT", False)
+            if enable_daily_loss_halt is None
+            else enable_daily_loss_halt
+        )
+
         self.daily_pnl = 0.0
         self.daily_trades = 0
         self.daily_wins = 0
@@ -42,49 +62,81 @@ class RiskManager:
     # 核心檢查
     # ═══════════════════════════════════════════════════════════
 
-    def can_trade(self) -> tuple:
+    def is_market_open(self, now: datetime = None) -> tuple:
         """
-        綜合風控檢查：是否允許交易。
+        判斷給定時刻是否為台指期交易時段：
+        - allow_night_session=True（預設）：
+          * 週一至週五 日盤 08:45 ~ 13:45
+          * 週一至週五 夜盤前半 15:00 ~ 23:59
+          * 週二至週六 跨午夜夜盤 00:00 ~ 05:00
+        - allow_night_session=False：沿用 config 的日盤起訖設定
+        """
+        now = now or datetime.now()
+        t = now.time()
+
+        if self.allow_night_session:
+            wd = now.weekday()  # 0=Mon .. 6=Sun
+            in_day = wd in (0, 1, 2, 3, 4) and (dt_time(8, 45) <= t <= dt_time(13, 45))
+            in_night_eve = wd in (0, 1, 2, 3, 4) and (t >= dt_time(15, 0))
+            in_night_late = wd in (1, 2, 3, 4, 5) and (t <= dt_time(5, 0))
+            if in_day or in_night_eve or in_night_late:
+                return True, "OK"
+            return False, f"非台指期交易時段 ({now.strftime('%a %H:%M')})"
+
+        market_open = now.replace(
+            hour=config.TRADING_START_HOUR,
+            minute=config.TRADING_START_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        market_close = now.replace(
+            hour=config.TRADING_END_HOUR,
+            minute=config.TRADING_END_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        if not (market_open <= now <= market_close):
+            return False, f"非交易時段 ({now.strftime('%H:%M')})"
+        return True, "OK"
+
+    def can_open_new_position(self, now: datetime = None) -> tuple:
+        """
+        檢查是否允許開立新倉（不影響既有部位的平倉動作）。
 
         Returns
         -------
         tuple : (allowed: bool, reason: str)
         """
-        # 每日重置
-        if date.today() != self._today:
+        if now is None and date.today() != self._today:
             self._reset_daily()
 
-        # 檢查 1：是否已被暫停
+        market_open, market_reason = self.is_market_open(now)
+        if not market_open:
+            return False, market_reason
+
         if self.is_halted:
             return False, f"交易已暫停: {self.halt_reason}"
 
-        # 檢查 2：交易時段
-        now = datetime.now()
-        market_open = now.replace(
-            hour=config.TRADING_START_HOUR,
-            minute=config.TRADING_START_MINUTE, second=0
-        )
-        market_close = now.replace(
-            hour=config.TRADING_END_HOUR,
-            minute=config.TRADING_END_MINUTE, second=0
-        )
-        if not (market_open <= now <= market_close):
-            return False, f"非交易時段 ({now.strftime('%H:%M')})"
-
-        # 檢查 3：每日最大虧損
-        if self.daily_pnl <= -config.MAX_DAILY_LOSS:
+        max_daily_loss = getattr(config, "MAX_DAILY_LOSS", 50_000)
+        if self.enable_daily_loss_halt and self.daily_pnl <= -max_daily_loss:
             self._halt(f"當日虧損已達上限 ({self.daily_pnl:,.0f} TWD)")
             return False, self.halt_reason
 
-        # 檢查 4：連續虧損
-        if self.consecutive_losses >= config.MAX_CONSECUTIVE_LOSSES:
+        max_consec = getattr(config, "MAX_CONSECUTIVE_LOSSES", 5)
+        if self.enable_consecutive_loss_halt and self.consecutive_losses >= max_consec:
             self._halt(
                 f"連續虧損 {self.consecutive_losses} 次，"
-                f"已達上限 {config.MAX_CONSECUTIVE_LOSSES} 次"
+                f"已達上限 {max_consec} 次"
             )
             return False, self.halt_reason
 
         return True, "OK"
+
+    def can_trade(self, now: datetime = None) -> tuple:
+        """
+        向後相容介面：等同 can_open_new_position。
+        """
+        return self.can_open_new_position(now)
 
     def check_position_limit(self, current_contracts: int) -> tuple:
         """
@@ -121,14 +173,23 @@ class RiskManager:
 
         self._save_state()
 
-        # 檢查是否觸發風控
-        if self.daily_pnl <= -config.MAX_DAILY_LOSS:
-            self._halt(f"當日虧損已達上限 ({self.daily_pnl:,.0f} TWD)")
+        # 檢查是否觸發風控（預設僅告警不自動停機，避免誤殺趨勢追蹤策略）
+        max_daily_loss = getattr(config, "MAX_DAILY_LOSS", 50_000)
+        if self.daily_pnl <= -max_daily_loss:
+            if self.enable_daily_loss_halt:
+                self._halt(f"當日虧損已達上限 ({self.daily_pnl:,.0f} TWD)")
+            else:
+                print(f"[RiskManager] ⚠️ 當日虧損提醒 ({self.daily_pnl:,.0f} TWD)，未啟用自動停機")
 
-        if self.consecutive_losses >= config.MAX_CONSECUTIVE_LOSSES:
-            self._halt(
-                f"連續虧損 {self.consecutive_losses} 次"
-            )
+        max_consec = getattr(config, "MAX_CONSECUTIVE_LOSSES", 5)
+        if self.consecutive_losses >= max_consec:
+            if self.enable_consecutive_loss_halt:
+                self._halt(f"連續虧損 {self.consecutive_losses} 次")
+            else:
+                print(
+                    f"[RiskManager] ⚠️ 連續虧損 {self.consecutive_losses} 次"
+                    "（趨勢追蹤策略正常現象，未停機）"
+                )
 
     def get_daily_summary(self) -> Dict:
         """取得今日交易摘要。"""

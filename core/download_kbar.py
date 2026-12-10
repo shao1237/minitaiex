@@ -74,64 +74,100 @@ def _get_trading_dates(start: str, end: str) -> list:
     return [d.strftime("%Y-%m-%d") for d in dates]
 
 
-def download_1m_kbars(api, start_date: str, end_date: str):
+def download_1m_kbars(api, start_date: str, end_date: str, chunk_days: int = 14):
     """
-    逐日下載 MXF 1 分鐘 K 線，存為 CSV。
-
-    Shioaji kbars() 建議一次只抓 1~2 天，大範圍會超時。
+    分批下載 MXF 1 分鐘 K 線並按日存為 CSV（預設每次抓取 14 天，失敗自動退回單日重試）。
     """
     contract = api.Contracts.Futures.MXF.MXFR1
     print(f"📦 合約: {contract.code} ({contract.name})")
 
     dates = _get_trading_dates(start_date, end_date)
-    total = len(dates)
-    downloaded = 0
-    skipped = 0
+    missing_dates = [
+        d for d in dates
+        if not os.path.exists(os.path.join(KBAR_1M_DIR, f"{d}.csv"))
+    ]
+    skipped = len(dates) - len(missing_dates)
+    if not missing_dates:
+        print(f"📥 所有日期皆已存在快取，跳過 {skipped} 天")
+        return
 
-    for idx, date_str in enumerate(dates):
+    # 依連續日曆跨度將缺漏日期切分為 <= chunk_days 天的批次
+    chunks = []
+    cur_chunk = [missing_dates[0]]
+    cur_start_dt = pd.Timestamp(missing_dates[0])
+    for d in missing_dates[1:]:
+        d_dt = pd.Timestamp(d)
+        if (d_dt - cur_start_dt).days < max(1, chunk_days):
+            cur_chunk.append(d)
+        else:
+            chunks.append(cur_chunk)
+            cur_chunk = [d]
+            cur_start_dt = d_dt
+    chunks.append(cur_chunk)
+
+    print(
+        f"⏳ 共有 {len(missing_dates)} 個交易日待下載（已跳過 {skipped} 天），"
+        f"切分為 {len(chunks)} 批 (每批最多 {chunk_days} 日曆天)..."
+    )
+
+    downloaded_days = 0
+    total_chunks = len(chunks)
+
+    def _save_day_df(df_sub: pd.DataFrame, date_str: str) -> bool:
         csv_path = os.path.join(KBAR_1M_DIR, f"{date_str}.csv")
+        if df_sub.empty or os.path.exists(csv_path):
+            return False
+        df_sub.to_csv(csv_path, index=False)
+        return True
 
-        # 跳過已下載
-        if os.path.exists(csv_path):
-            skipped += 1
-            continue
-
+    for idx, chunk in enumerate(chunks):
+        c_start = chunk[0]
+        c_end = chunk[-1]
         try:
             kbars = api.kbars(
                 contract=contract,
-                start=date_str,
-                end=date_str,
+                start=c_start,
+                end=c_end,
             )
             df = pd.DataFrame({**kbars})
+            if not df.empty:
+                df["ts"] = pd.to_datetime(df["ts"])
+                df = df.rename(columns={"ts": "datetime"})
+                df["_day"] = df["datetime"].dt.strftime("%Y-%m-%d")
+                chunk_set = set(chunk)
+                for d_str, grp in df.groupby("_day"):
+                    if d_str in chunk_set:
+                        if _save_day_df(grp.drop(columns=["_day"]), d_str):
+                            downloaded_days += 1
 
-            if df.empty:
-                # 可能是國定假日
-                continue
-
-            df["ts"] = pd.to_datetime(df["ts"])
-            df = df.rename(columns={"ts": "datetime"})
-
-            # 取消時段過濾，保留全時段（包含夜盤 15:00 ~ 05:00）
-            # df = df[(df["datetime"].dt.time >= pd.Timestamp("08:45").time()) &
-            #          (df["datetime"].dt.time <= pd.Timestamp("13:45").time())]
-
-            if df.empty:
-                continue
-
-            df.to_csv(csv_path, index=False)
-            downloaded += 1
-
-            if (idx + 1) % 10 == 0 or idx == total - 1:
-                print(f"  [{idx+1}/{total}] 下載: {downloaded}, 跳過: {skipped}, 目前日期: {date_str}")
-
-            # Rate limit: Shioaji 建議不要太快
-            time.sleep(0.5)
+            if (idx + 1) % 5 == 0 or idx == total_chunks - 1:
+                print(
+                    f"  [{idx+1}/{total_chunks}] 區間 {c_start} ~ {c_end} | "
+                    f"累計新增: {downloaded_days} 天"
+                )
+            time.sleep(0.4)
 
         except Exception as e:
-            print(f"  ⚠️ {date_str} 下載失敗: {e}")
-            time.sleep(2)
+            print(f"  ⚠️ 批次 {c_start}~{c_end} 失敗 ({e})，改採單日重試...")
+            time.sleep(1.5)
+            for d_str in chunk:
+                csv_path = os.path.join(KBAR_1M_DIR, f"{d_str}.csv")
+                if os.path.exists(csv_path):
+                    continue
+                try:
+                    kbars = api.kbars(contract=contract, start=d_str, end=d_str)
+                    df = pd.DataFrame({**kbars})
+                    if not df.empty:
+                        df["ts"] = pd.to_datetime(df["ts"])
+                        df = df.rename(columns={"ts": "datetime"})
+                        if _save_day_df(df, d_str):
+                            downloaded_days += 1
+                    time.sleep(0.5)
+                except Exception as e2:
+                    print(f"    ⚠️ {d_str} 單日下載失敗: {e2}")
+                    time.sleep(2)
 
-    print(f"\n📥 下載完成！新增 {downloaded} 天，跳過 {skipped} 天")
+    print(f"\n📥 下載完成！新增 {downloaded_days} 天，跳過 {skipped} 天")
 
 
 def aggregate_to_5min() -> pd.DataFrame:
@@ -202,6 +238,80 @@ def load_5min_data() -> pd.DataFrame:
         return aggregate_to_5min()
 
 
+def resample_to_60min(df_5m: pd.DataFrame) -> pd.DataFrame:
+    """將 5 分鐘 K 線聚合成 60 分鐘 K 線（保留日夜盤全時段）。"""
+    if df_5m.empty:
+        return pd.DataFrame()
+    return (
+        df_5m.resample("60min")
+        .agg({
+            "Open": "first",
+            "High": "max",
+            "Low": "min",
+            "Close": "last",
+            "Volume": "sum",
+        })
+        .dropna()
+    )
+
+
+def load_60min_data() -> pd.DataFrame:
+    """從本地 5 分 K 快取聚合並讀取 60 分鐘 K 線。"""
+    return resample_to_60min(load_5min_data())
+
+
+def build_back_adjusted_series(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Panama 逆向換月價差調整工具：
+    偵測每月第三個週三結算日 15:00 新合約開盤相對於前一筆收盤的跳空缺口 (gap = Open_new - Close_prev)，
+    並將該結算時點以前的所有歷史 OHLC 價格同步平移，用來檢驗除權息換月基差對趨勢指標與報酬的敏感度。
+    """
+    if df.empty:
+        return df.copy(), pd.DataFrame(columns=["date", "prev_ts", "new_ts", "prev_close", "new_open", "gap_pts"])
+
+    adj = df.copy()
+    dates = sorted(set(adj.index.date))
+    rollover_records = []
+    ohlc_cols = [c for c in ("Open", "High", "Low", "Close") if c in adj.columns]
+    night_start = pd.Timestamp("15:00").time()
+
+    for d in dates:
+        dt = pd.Timestamp(d)
+        if not (dt.weekday() == 2 and 15 <= dt.day <= 21):
+            continue
+
+        day_mask = adj.index.date == d
+        day_idx = adj.index[day_mask]
+        night_bars = day_idx[day_idx.time >= night_start]
+        if len(night_bars) == 0:
+            continue
+
+        new_ts = night_bars[0]
+        prior_mask = adj.index < new_ts
+        if not prior_mask.any():
+            continue
+
+        prev_ts = adj.index[prior_mask][-1]
+        prev_close = float(adj.loc[prev_ts, "Close"])
+        new_open = float(adj.loc[new_ts, "Open"])
+        gap_pts = new_open - prev_close
+
+        if gap_pts != 0.0:
+            adj.loc[prior_mask, ohlc_cols] = adj.loc[prior_mask, ohlc_cols] + gap_pts
+
+        rollover_records.append({
+            "date": str(d),
+            "prev_ts": prev_ts,
+            "new_ts": new_ts,
+            "prev_close": prev_close,
+            "new_open": new_open,
+            "gap_pts": gap_pts,
+        })
+
+    roll_df = pd.DataFrame(rollover_records)
+    return adj, roll_df
+
+
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="下載 MXF 歷史 1 分 K 並聚合為 5 分 K")
@@ -209,6 +319,8 @@ if __name__ == "__main__":
                         help="起始日期 (default: 2026-01-02)")
     parser.add_argument("--end", type=str, default=datetime.now().strftime("%Y-%m-%d"),
                         help="結束日期 (default: 今天)")
+    parser.add_argument("--chunk-days", type=int, default=14,
+                        help="每次 API 抓取的日曆天數跨度 (default: 14)")
     parser.add_argument("--aggregate-only", action="store_true",
                         help="只做聚合，不下載")
     args = parser.parse_args()
@@ -218,7 +330,7 @@ if __name__ == "__main__":
     else:
         api = _login()
         try:
-            download_1m_kbars(api, args.start, args.end)
+            download_1m_kbars(api, args.start, args.end, chunk_days=args.chunk_days)
             aggregate_to_5min()
         finally:
             api.logout()

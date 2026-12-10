@@ -26,13 +26,15 @@ class IntradayBacktester:
     """
 
     def __init__(self, initial_capital=500_000, commission=20, slippage=1,
-                 multiplier=50, force_close_time=None, rollover_mode="settlement_close"):
+                 multiplier=50, force_close_time=None, rollover_mode="settlement_close",
+                 tax_rate: float = 0.00002):
         self.initial_capital = initial_capital
         self.commission = commission
         self.slippage = slippage
         self.multiplier = multiplier
         self.force_close_time = pd.Timestamp(force_close_time).time() if force_close_time else None
         self.rollover_mode = rollover_mode  # "settlement_close" (13:25~15:00) or "skip_settlement_day" (05:00~15:00)
+        self.tax_rate = tax_rate
 
     def run(self, df: pd.DataFrame, strategy_func: Callable, **kwargs) -> Dict:
         """
@@ -98,18 +100,21 @@ class IntradayBacktester:
 
                     position.loc[close_from:clear_end] = 0
 
-        # 4. 逐 bar 計算損益
-        price_change = df["Close"].diff()
-        bar_pnl_points = position.shift(1).fillna(0) * price_change
+        # 4. 逐 bar 計算損益（嚴格對齊實盤：t 收線產生訊號 → t+1 開盤價 Open[t+1] 成交）
+        prev_pos = position.shift(1).fillna(0)
+        gap_points = (df["Open"] - df["Close"].shift(1)).fillna(0)
+        intra_points = (df["Close"] - df["Open"]).fillna(0)
+        bar_pnl_points = prev_pos * gap_points + position * intra_points
 
-        # 5. 交易成本（每次換倉）
-        trades_indicator = position.diff().abs().fillna(0)
-        cost_per_trade = self.commission + self.slippage * self.multiplier
-        total_costs = trades_indicator * cost_per_trade
+        # 5. 交易成本（每次換倉：手續費 + 滑價 + 期交稅）
+        trades_indicator = position.diff().abs().fillna(position.abs())
+        tax_per_side = df["Open"] * self.multiplier * self.tax_rate
+        cost_per_side = self.commission + self.slippage * self.multiplier + tax_per_side
+        total_costs = trades_indicator * cost_per_side
 
         # 6. 淨損益
-        bar_pnl = bar_pnl_points * self.multiplier - total_costs
-        bar_pnl = bar_pnl.fillna(0)
+        gross_bar_pnl = (bar_pnl_points * self.multiplier).fillna(0)
+        bar_pnl = (gross_bar_pnl - total_costs).fillna(0)
 
         # 7. 權益曲線
         equity_curve = self.initial_capital + bar_pnl.cumsum()
@@ -118,37 +123,50 @@ class IntradayBacktester:
         trade_list = self._extract_trades(df, position)
 
         # 9. 統計指標
-        stats = self._calc_stats(equity_curve, bar_pnl, trade_list, df)
+        stats = self._calc_stats(equity_curve, bar_pnl, trade_list, df, gross_bar_pnl, total_costs)
         stats["equity_curve"] = equity_curve
 
         return stats
 
     def _extract_trades(self, df, position) -> list:
-        """從持倉變化中提取每筆交易（進場→出場）"""
+        """從持倉變化中提取每筆交易（進場 Open → 出場 Open）"""
         trades = []
+        if len(df) == 0:
+            return trades
+
         in_trade = False
         entry_bar = None
-        entry_price = 0
+        entry_price = 0.0
         direction = 0
 
+        if position.iloc[0] != 0:
+            in_trade = True
+            entry_bar = df.index[0]
+            entry_price = float(df["Open"].iloc[0])
+            direction = int(position.iloc[0])
+
         for i in range(1, len(df)):
-            prev_pos = position.iloc[i - 1]
-            curr_pos = position.iloc[i]
+            prev_pos = int(position.iloc[i - 1])
+            curr_pos = int(position.iloc[i])
 
             # 開倉
             if prev_pos == 0 and curr_pos != 0:
                 in_trade = True
                 entry_bar = df.index[i]
-                entry_price = df["Close"].iloc[i]
+                entry_price = float(df["Open"].iloc[i])
                 direction = curr_pos
 
             # 平倉或反手
             elif in_trade and curr_pos != direction:
-                exit_price = df["Close"].iloc[i]
+                exit_price = float(df["Open"].iloc[i])
                 pnl_points = (exit_price - entry_price) * direction
-                pnl_cash = (pnl_points * self.multiplier
-                            - self.commission * 2
-                            - self.slippage * self.multiplier * 2)
+                tax_cash = (entry_price + exit_price) * self.multiplier * self.tax_rate
+                pnl_cash = (
+                    pnl_points * self.multiplier
+                    - self.commission * 2
+                    - self.slippage * self.multiplier * 2
+                    - tax_cash
+                )
 
                 duration = (df.index[i] - entry_bar).total_seconds() / 60
 
@@ -163,10 +181,10 @@ class IntradayBacktester:
                     "duration_min": duration,
                 })
 
-                # 如果是反手，立即開新倉
+                # 如果是反手，立即以同一根 Open 開新倉
                 if curr_pos != 0:
                     entry_bar = df.index[i]
-                    entry_price = df["Close"].iloc[i]
+                    entry_price = float(df["Open"].iloc[i])
                     direction = curr_pos
                 else:
                     in_trade = False
@@ -174,8 +192,9 @@ class IntradayBacktester:
 
         return trades
 
-    def _calc_stats(self, equity_curve, bar_pnl, trade_list, df) -> Dict:
-        """計算統計指標"""
+    def _calc_stats(self, equity_curve, bar_pnl, trade_list, df,
+                    gross_bar_pnl=None, total_costs_series=None) -> Dict:
+        """計算統計指標（以真實日報酬率年化 Sharpe）"""
         total_return = (equity_curve.iloc[-1] - self.initial_capital) / self.initial_capital
 
         # 交易統計
@@ -202,16 +221,24 @@ class IntradayBacktester:
             avg_duration = 0
             trades_per_day = 0
 
-        # Max Drawdown
+        # Max Drawdown (% & TWD)
         rolling_max = equity_curve.cummax()
-        drawdown = (equity_curve - rolling_max) / rolling_max
+        drawdown_twd = equity_curve - rolling_max
+        drawdown = drawdown_twd / rolling_max
         max_drawdown = drawdown.min()
+        max_drawdown_twd = float(drawdown_twd.min())
 
-        # Sharpe (用 bar 級別損益，年化以 5 分 K 棒數估算)
-        # 一天 ≈ 60 根 5 分 K，一年 ≈ 250 天 → 15000 根
-        bars_per_year = 60 * 250
-        daily_return = bar_pnl / self.initial_capital
-        sharpe = (daily_return.mean() / daily_return.std()) * (bars_per_year ** 0.5) if daily_return.std() != 0 else 0
+        # 真實日年化 Sharpe (以每日淨損益 / 初始資金 * sqrt(252))
+        daily_pnl = bar_pnl.groupby(bar_pnl.index.date).sum() / self.initial_capital
+        sharpe = (
+            float((daily_pnl.mean() / daily_pnl.std()) * np.sqrt(252))
+            if len(daily_pnl) > 1 and daily_pnl.std() != 0
+            else 0.0
+        )
+
+        gross_pnl = float(gross_bar_pnl.sum()) if gross_bar_pnl is not None else float(bar_pnl.sum())
+        total_costs_val = float(total_costs_series.sum()) if total_costs_series is not None else 0.0
+        avg_gross_points_per_trade = float(gross_pnl / self.multiplier / n_trades) if n_trades > 0 else 0.0
 
         return {
             "total_return_pct": total_return * 100,
@@ -223,7 +250,11 @@ class IntradayBacktester:
             "avg_duration_min": avg_duration,
             "trades_per_day": trades_per_day,
             "max_drawdown_pct": max_drawdown * 100,
+            "max_drawdown_twd": max_drawdown_twd,
             "sharpe_ratio": sharpe,
             "final_equity": equity_curve.iloc[-1],
+            "gross_pnl": gross_pnl,
+            "total_costs": total_costs_val,
+            "avg_gross_points_per_trade": avg_gross_points_per_trade,
             "trade_list": trade_list,
         }

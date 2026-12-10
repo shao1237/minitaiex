@@ -49,10 +49,16 @@ class StrategyEngine:
         """
         根據最新 5 分 K 行情計算交易信號，並套用結算日保護規則。
         """
-        needs_warmup = "Session Edge Ensemble" not in self.strategy_name
-        min_bars = getattr(config, "WARMUP_BARS", 120)
+        if "Keltner Pure" in self.strategy_name:
+            ema_len = getattr(config, "KC60_EMA_LEN", 20)
+            min_bars = max(ema_len + 5, 30)
+            insufficient = df.empty or len(df) < min_bars
+        else:
+            needs_warmup = "Session Edge Ensemble" not in self.strategy_name
+            min_bars = getattr(config, "WARMUP_BARS", 120)
+            insufficient = df.empty or (needs_warmup and len(df) < min(min_bars, 100))
 
-        if df.empty or (needs_warmup and len(df) < min(min_bars, 100)):
+        if insufficient:
             return {
                 "signal": 0,
                 "prev_signal": self.last_signal,
@@ -86,14 +92,22 @@ class StrategyEngine:
                 "reason": reason,
             }
 
-        # 2. 計算策略信號
+        # 2. 計算策略信號（將 prev_signal 作為狀態機初始態，防止有限視窗重置部位）
         try:
-            if "Swing + Keltner Hybrid" in self.strategy_name:
+            if "Keltner Pure" in self.strategy_name:
+                signals = self.strategy_func(
+                    df,
+                    ema_len=getattr(config, "KC60_EMA_LEN", 20),
+                    atr_mult=getattr(config, "KC60_ATR_MULT", 2.0),
+                    initial_signal=prev_signal,
+                )
+            elif "Swing + Keltner Hybrid" in self.strategy_name:
                 signals = self.strategy_func(
                     df,
                     swing_len=getattr(config, "SWING_LEN", 5),
                     ema_len=getattr(config, "EMA_LEN", 60),
                     atr_mult=getattr(config, "ATR_MULT", 2.0),
+                    initial_signal=prev_signal,
                 )
             elif "Trendlines" in self.strategy_name:
                 signals = self.strategy_func(df, lookback=5)
@@ -145,6 +159,17 @@ class StrategyEngine:
         return "HOLD"
 
     def _describe_action(self, action: str, signal: int) -> str:
+        if "Keltner Pure" in self.strategy_name:
+            descriptions = {
+                "HOLD": "持倉續抱 (60分K 波段)" if signal != 0 else "繼續觀望",
+                "OPEN_LONG": "突破 Keltner 上軌 → 開多單",
+                "OPEN_SHORT": "跌破 Keltner 下軌 → 開空單",
+                "CLOSE": "跌破 Keltner 下軌 → 平倉空手",
+                "REVERSE_LONG": "由空翻多 (突破上軌) → 反手做多",
+                "REVERSE_SHORT": "由多翻空 (跌破下軌) → 反手做空",
+            }
+            return descriptions.get(action, action)
+
         descriptions = {
             "HOLD": "持倉續抱 (跨日夜盤波段)" if signal != 0 else "繼續觀望",
             "OPEN_LONG": "雙強突破上軌 + Swing High → 開多單",

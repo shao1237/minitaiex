@@ -9,6 +9,7 @@
 import os
 import sys
 import json
+import time
 import pandas as pd
 from datetime import datetime, timedelta
 from typing import Optional, Dict, List
@@ -109,6 +110,71 @@ class BrokerAPI:
     # 行情數據（5 分 K 即時聚合 + 日夜盤全時段）
     # ═══════════════════════════════════════════════════════════
 
+    def _fetch_resampled_live_kbars(self, rule: str, fetch_days: int) -> pd.DataFrame:
+        """從 Shioaji 抓取近 N 天 1 分 K 並聚合成指定週期，嚴格剔除尚未收線的當根 K 棒。"""
+        if not (self.api and self.contract):
+            return pd.DataFrame()
+
+        now = datetime.now()
+        days_candidates = [fetch_days] if fetch_days <= 7 else [fetch_days, 7]
+        last_err = None
+
+        for days in days_candidates:
+            try:
+                start_str = (now - timedelta(days=days)).strftime("%Y-%m-%d")
+                end_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+                kbars = self.api.kbars(
+                    contract=self.contract,
+                    start=start_str,
+                    end=end_str,
+                )
+                df_1m = pd.DataFrame({**kbars})
+                if df_1m.empty or "ts" not in df_1m.columns:
+                    return pd.DataFrame()
+
+                df_1m["datetime"] = pd.to_datetime(df_1m["ts"])
+                df_1m = df_1m.sort_values("datetime").reset_index(drop=True)
+                df_1m["date"] = df_1m["datetime"].dt.date
+
+                df_res = (
+                    df_1m.set_index("datetime")
+                    .groupby("date")
+                    .resample(rule)
+                    .agg({
+                        "Open": "first",
+                        "High": "max",
+                        "Low": "min",
+                        "Close": "last",
+                        "Volume": "sum",
+                    })
+                    .dropna()
+                    .reset_index()
+                )
+                df_res = df_res.drop(columns=["date"]).rename(columns={"datetime": "Date"}).set_index("Date")
+
+                # 剔除當前尚未收完的 K 棒（避免盤中未收線假突破）
+                current_bucket = pd.Timestamp(now).floor(rule)
+                return df_res[df_res.index < current_bucket]
+            except Exception as e:
+                last_err = e
+
+        if last_err is not None:
+            print(f"[BrokerAPI] ⚠️ 即時 {rule} K 抓取失敗，使用本地快取: {last_err}")
+        return pd.DataFrame()
+
+    @staticmethod
+    def _combine_kbars(local_df: pd.DataFrame, live_df: pd.DataFrame, bars: int) -> pd.DataFrame:
+        """拼接本地與即時 K 棒並去重排序。"""
+        if not local_df.empty and not live_df.empty:
+            combined = pd.concat([local_df, live_df])
+            combined = combined[~combined.index.duplicated(keep="last")].sort_index()
+            return combined.iloc[-bars:] if len(combined) > bars else combined
+        if not live_df.empty:
+            return live_df.iloc[-bars:] if len(live_df) > bars else live_df
+        if not local_df.empty:
+            return local_df.iloc[-bars:] if len(local_df) > bars else local_df
+        return pd.DataFrame()
+
     def get_5min_kbars(self, bars: int = 300) -> pd.DataFrame:
         """
         取得最新已完成之 5 分鐘 K 線（包含日盤與夜盤）。
@@ -122,56 +188,24 @@ class BrokerAPI:
         except Exception:
             pass
 
-        live_df = pd.DataFrame()
-        if self.api and self.contract:
-            try:
-                now = datetime.now()
-                start_str = (now - timedelta(days=7)).strftime("%Y-%m-%d")
-                end_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
-                kbars = self.api.kbars(
-                    contract=self.contract,
-                    start=start_str,
-                    end=end_str,
-                )
-                df_1m = pd.DataFrame({**kbars})
-                if not df_1m.empty and "ts" in df_1m.columns:
-                    df_1m["datetime"] = pd.to_datetime(df_1m["ts"])
-                    df_1m = df_1m.sort_values("datetime").reset_index(drop=True)
-                    df_1m["date"] = df_1m["datetime"].dt.date
+        live_df = self._fetch_resampled_live_kbars("5min", fetch_days=7)
+        return self._combine_kbars(local_df, live_df, bars)
 
-                    df_5m = (
-                        df_1m.set_index("datetime")
-                        .groupby("date")
-                        .resample("5min")
-                        .agg({
-                            "Open": "first",
-                            "High": "max",
-                            "Low": "min",
-                            "Close": "last",
-                            "Volume": "sum",
-                        })
-                        .dropna()
-                        .reset_index()
-                    )
-                    df_5m = df_5m.drop(columns=["date"]).rename(columns={"datetime": "Date"}).set_index("Date")
+    def get_60min_kbars(self, bars: int = 120, fetch_days: int = 14) -> pd.DataFrame:
+        """
+        取得最新已完成之 60 分鐘 K 線（包含日盤與夜盤）。
+        1. 若已連接 Shioaji API，抓取近 14 天（失敗時退回 7 天）1 分 K 即時聚合成 60 分 K，並剔除未收完當根。
+        2. 自動讀取本地 60 分 K 快取並與即時 K 棒拼接。
+        """
+        local_df = pd.DataFrame()
+        try:
+            from core.download_kbar import load_60min_data
+            local_df = load_60min_data()
+        except Exception:
+            pass
 
-                    # 剔除當前尚未收完的 5 分鐘 K 棒（避免盤中未收線假突破）
-                    current_bucket = pd.Timestamp(now).floor("5min")
-                    df_5m = df_5m[df_5m.index < current_bucket]
-                    live_df = df_5m
-            except Exception as e:
-                print(f"[BrokerAPI] ⚠️ 即時 5 分 K 抓取失敗，使用本地快取: {e}")
-
-        if not local_df.empty and not live_df.empty:
-            combined = pd.concat([local_df, live_df])
-            combined = combined[~combined.index.duplicated(keep="last")].sort_index()
-            return combined.iloc[-bars:] if len(combined) > bars else combined
-        elif not live_df.empty:
-            return live_df.iloc[-bars:] if len(live_df) > bars else live_df
-        elif not local_df.empty:
-            return local_df.iloc[-bars:] if len(local_df) > bars else local_df
-
-        return pd.DataFrame()
+        live_df = self._fetch_resampled_live_kbars("60min", fetch_days=fetch_days)
+        return self._combine_kbars(local_df, live_df, bars)
 
     def get_historical_data(self, days: int = 120) -> pd.DataFrame:
         """相容舊介面：預設回傳 5 分 K 資料。"""
@@ -204,9 +238,38 @@ class BrokerAPI:
     # 下單
     # ═══════════════════════════════════════════════════════════
 
-    def place_order(self, direction: int, contracts: int = 1,
-                    price: Optional[float] = None) -> Dict:
-        """下單（1=做多, -1=做空）。"""
+    @staticmethod
+    def _parse_direction(raw_dir) -> int:
+        """相容解析 Shioaji Action Enum 或字串為部位方向 (1=Buy, -1=Sell, 0=無)。"""
+        if raw_dir is None:
+            return 0
+        if isinstance(raw_dir, (int, float)) and not isinstance(raw_dir, bool):
+            return 1 if raw_dir > 0 else (-1 if raw_dir < 0 else 0)
+        val = str(getattr(raw_dir, "value", raw_dir)).strip().lower().split(".")[-1]
+        if val in ("buy", "b", "long"):
+            return 1
+        if val in ("sell", "s", "short"):
+            return -1
+        return 0
+
+    @staticmethod
+    def _parse_status(raw_status) -> str:
+        """相容解析 Shioaji Status Enum 或字串為狀態名稱。"""
+        if raw_status is None:
+            return ""
+        val = str(getattr(raw_status, "value", raw_status)).strip()
+        return val.split(".")[-1]
+
+    def place_order(
+        self,
+        direction: int,
+        contracts: int = 1,
+        price: Optional[float] = None,
+        octype: str = "Auto",
+        confirm_timeout_sec: float = 5.0,
+        poll_interval_sec: float = 0.25,
+    ) -> Dict:
+        """下單（1=做多, -1=做空），實盤模式嚴格等待委託狀態確認並計算真實成交均價。"""
         current_price = price or self.get_current_price()
         action = "Buy" if direction == 1 else "Sell"
 
@@ -214,25 +277,131 @@ class BrokerAPI:
             return self._paper_order(direction, contracts, current_price)
 
         if not self.api or not self.contract:
-            return {"success": False, "order_id": "", "price": 0, "msg": "API 未連接"}
+            return {
+                "success": False,
+                "partial": False,
+                "filled_qty": 0,
+                "status": "Disconnected",
+                "order_id": "",
+                "price": 0.0,
+                "msg": "API 未連接",
+            }
 
         try:
-            order = self.api.Order(
+            order_kwargs = dict(
                 price=0,
                 quantity=contracts,
                 action=sj.constant.Action.Buy if direction == 1 else sj.constant.Action.Sell,
                 price_type=sj.constant.FuturesPriceType.MKT,
                 order_type=sj.constant.OrderType.IOC,
             )
+            if HAS_SHIOAJI and hasattr(sj.constant, "FuturesOCType"):
+                order_kwargs["octype"] = getattr(
+                    sj.constant.FuturesOCType,
+                    octype,
+                    sj.constant.FuturesOCType.Auto,
+                )
+            try:
+                order = self.api.Order(**order_kwargs)
+            except TypeError:
+                order_kwargs.pop("octype", None)
+                order = self.api.Order(**order_kwargs)
+
             trade = self.api.place_order(self.contract, order)
-            return {
-                "success": True,
-                "order_id": str(trade.order.id),
-                "price": current_price,
-                "msg": f"實盤下單成功: {action} {contracts}口 @ ≈{current_price:.0f}",
-            }
         except Exception as e:
-            return {"success": False, "order_id": "", "price": 0, "msg": f"下單失敗: {e}"}
+            return {
+                "success": False,
+                "partial": False,
+                "filled_qty": 0,
+                "status": "Error",
+                "order_id": "",
+                "price": 0.0,
+                "msg": f"下單失敗: {e}",
+            }
+
+        order_id = str(getattr(getattr(trade, "order", None), "id", "") or "")
+        deadline = time.monotonic() + max(confirm_timeout_sec, 0.0)
+        status_str = ""
+        deal_qty = 0
+        fill_price = float(current_price or 0.0)
+        status_msg = ""
+
+        while True:
+            try:
+                self.api.update_status(self.api.futopt_account, trade=trade)
+            except TypeError:
+                try:
+                    self.api.update_status(self.api.futopt_account)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+            status_obj = getattr(trade, "status", None)
+            status_str = self._parse_status(getattr(status_obj, "status", None))
+            deals = getattr(status_obj, "deals", None) or []
+            deal_qty = int(getattr(status_obj, "deal_quantity", 0) or 0)
+            if deal_qty == 0 and deals:
+                deal_qty = sum(int(getattr(d, "quantity", 0) or 0) for d in deals)
+
+            if deals:
+                total_d_qty = sum(int(getattr(d, "quantity", 0) or 0) for d in deals)
+                if total_d_qty > 0:
+                    fill_price = sum(
+                        float(getattr(d, "price", 0.0) or 0.0) * int(getattr(d, "quantity", 0) or 0)
+                        for d in deals
+                    ) / total_d_qty
+            elif getattr(status_obj, "modified_price", 0):
+                fill_price = float(status_obj.modified_price)
+
+            status_msg = str(getattr(status_obj, "msg", "") or "")
+
+            if status_str == "Filled" or deal_qty >= contracts:
+                filled = deal_qty or contracts
+                return {
+                    "success": True,
+                    "partial": False,
+                    "filled_qty": filled,
+                    "status": "Filled",
+                    "order_id": order_id,
+                    "price": fill_price,
+                    "msg": f"實盤成交: {action} {filled}口 @ {fill_price:.0f}",
+                }
+
+            if status_str in ("Cancelled", "Failed", "Inactive"):
+                if deal_qty > 0:
+                    return {
+                        "success": False,
+                        "partial": True,
+                        "filled_qty": deal_qty,
+                        "status": status_str,
+                        "order_id": order_id,
+                        "price": fill_price,
+                        "msg": f"部分成交後{status_str} ({deal_qty}/{contracts}口 @ {fill_price:.0f}): {status_msg}",
+                    }
+                return {
+                    "success": False,
+                    "partial": False,
+                    "filled_qty": 0,
+                    "status": status_str,
+                    "order_id": order_id,
+                    "price": 0.0,
+                    "msg": f"委託未成交 ({status_str}): {status_msg}",
+                }
+
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(min(poll_interval_sec, max(deadline - time.monotonic(), 0.01)))
+
+        return {
+            "success": False,
+            "partial": deal_qty > 0,
+            "filled_qty": deal_qty,
+            "status": status_str or "Timeout",
+            "order_id": order_id,
+            "price": fill_price if deal_qty > 0 else 0.0,
+            "msg": f"委託狀態逾時未確認 ({status_str or 'Timeout'}, 已成交 {deal_qty}/{contracts}口)",
+        }
 
     def _paper_order(self, direction: int, contracts: int, price: float) -> Dict:
         """模擬下單（Paper Trading）。"""
@@ -253,6 +422,9 @@ class BrokerAPI:
 
         return {
             "success": True,
+            "partial": False,
+            "filled_qty": contracts,
+            "status": "Filled",
             "order_id": order_id,
             "price": price,
             "msg": f"🧪 模擬下單: {action} {contracts}口 @ {price:.0f}",
@@ -263,8 +435,8 @@ class BrokerAPI:
     # ═══════════════════════════════════════════════════════════
 
     def get_position(self) -> Dict:
-        """查詢目前持倉。保證 contracts==0 時 direction 一律為 0。"""
-        _EMPTY = {"direction": 0, "contracts": 0, "entry_price": 0.0}
+        """查詢目前持倉。相容 Enum 方向與多列部位彙總，保證 contracts==0 時 direction==0。"""
+        _EMPTY = {"direction": 0, "contracts": 0, "entry_price": 0.0, "codes": []}
 
         if self.paper_trading:
             direction = self._paper_position or 0
@@ -275,6 +447,7 @@ class BrokerAPI:
                 "direction": 1 if direction > 0 else (-1 if direction < 0 else 0),
                 "contracts": contracts,
                 "entry_price": self._paper_entry_price if contracts > 0 else 0.0,
+                "codes": [],
             }
 
         if not self.api:
@@ -282,24 +455,54 @@ class BrokerAPI:
 
         try:
             positions = self.api.list_positions(self.api.futopt_account)
-            if positions is None:
+            if not positions:
                 return _EMPTY.copy()
+
+            futures_code = getattr(config, "FUTURES_CODE", "MXF")
+            matched_codes = []
+            net_signed = 0
+            long_qty = 0
+            long_notional = 0.0
+            short_qty = 0
+            short_notional = 0.0
+
             for pos in positions:
-                if config.FUTURES_CODE in str(getattr(pos, "code", "")):
-                    quantity = getattr(pos, "quantity", 0) or 0
-                    if quantity == 0:
-                        return _EMPTY.copy()
-                    raw_dir = getattr(pos, "direction", None)
-                    direction = 1 if raw_dir == "Buy" else (-1 if raw_dir == "Sell" else 0)
-                    if direction == 0:
-                        return _EMPTY.copy()
-                    raw_price = getattr(pos, "price", 0)
-                    entry_price = float(raw_price) if raw_price else 0.0
-                    return {
-                        "direction": direction,
-                        "contracts": quantity,
-                        "entry_price": entry_price,
-                    }
+                code = str(getattr(pos, "code", "") or "")
+                if futures_code not in code:
+                    continue
+                quantity = int(getattr(pos, "quantity", 0) or 0)
+                if quantity <= 0:
+                    continue
+                direction = self._parse_direction(getattr(pos, "direction", None))
+                if direction == 0:
+                    continue
+
+                matched_codes.append(code)
+                net_signed += direction * quantity
+                raw_price = float(getattr(pos, "price", 0.0) or 0.0)
+                if direction == 1:
+                    long_qty += quantity
+                    long_notional += raw_price * quantity
+                else:
+                    short_qty += quantity
+                    short_notional += raw_price * quantity
+
+            if net_signed == 0:
+                return {"direction": 0, "contracts": 0, "entry_price": 0.0, "codes": matched_codes}
+
+            final_dir = 1 if net_signed > 0 else -1
+            qty = abs(net_signed)
+            avg_price = (
+                (long_notional / long_qty)
+                if (final_dir == 1 and long_qty > 0)
+                else ((short_notional / short_qty) if (final_dir == -1 and short_qty > 0) else 0.0)
+            )
+            return {
+                "direction": final_dir,
+                "contracts": qty,
+                "entry_price": avg_price,
+                "codes": matched_codes,
+            }
         except Exception as e:
             print(f"[BrokerAPI] 部位查詢失敗: {e}")
 
