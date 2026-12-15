@@ -43,7 +43,8 @@ def send_message(text: str, parse_mode: str = "HTML") -> bool:
 
 
 def notify_trade(action: str, direction: str, price: float, reason: str = "",
-                 strategy_name: str = None, paper_trading: bool = None):
+                 strategy_name: str = None, paper_trading: bool = None,
+                 cumulative_pnl: float = None):
     """
     推送交易通知。
 
@@ -55,12 +56,14 @@ def notify_trade(action: str, direction: str, price: float, reason: str = "",
     reason : str  觸發原因
     strategy_name : str  實際執行策略名稱（未指定時沿用 config.PRIMARY_STRATEGY）
     paper_trading : bool  是否模擬盤（未指定時沿用 config.PAPER_TRADING）
+    cumulative_pnl : float  平倉後累積損益 (TWD)，若提供則顯示於訊息中
     """
     emoji = "🟢" if direction == "LONG" else "🔴"
     action_text = "開倉" if action == "OPEN" else "平倉"
     is_paper = getattr(config, "PAPER_TRADING", True) if paper_trading is None else paper_trading
     mode = "🧪 模擬盤" if is_paper else "🔥 實盤"
     display_strategy = strategy_name or getattr(config, "PRIMARY_STRATEGY", "Unknown")
+    cum_line = f"💵 累積損益: <code>{cumulative_pnl:+,.0f} TWD</code>\n" if cumulative_pnl is not None else ""
 
     msg = (
         f"{emoji} <b>{action_text} {direction}</b>\n"
@@ -68,6 +71,7 @@ def notify_trade(action: str, direction: str, price: float, reason: str = "",
         f"💰 價格: <code>{price:.0f}</code>\n"
         f"📊 策略: {display_strategy}\n"
         f"📝 原因: {reason}\n"
+        f"{cum_line}"
         f"🏷️ 模式: {mode}\n"
     )
     send_message(msg)

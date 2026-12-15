@@ -30,8 +30,11 @@ import time
 import json
 import signal
 import argparse
+import tempfile
+import threading
 import traceback
 from datetime import datetime
+from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if hasattr(sys.stdout, "reconfigure"):
@@ -68,6 +71,13 @@ class AutoTrader:
         self.running = False
         os.makedirs(config.LOG_DIR, exist_ok=True)
         self.state_path = os.path.join(config.LOG_DIR, "position_state.json")
+        self.balance_path = os.path.join(config.LOG_DIR, "balance.json")
+        self._balance_lock = threading.Lock()
+        self._cached_balance = 0.0
+        if not self.dry_run:
+            self._init_balance_file()
+        else:
+            self._cached_balance = self._safe_get_balance()
 
         resolved_strategy = strategy_name or DEFAULT_STRATEGY
         tf_label = "60 分 K" if timeframe == "60min" else "5 分 K"
@@ -107,9 +117,10 @@ class AutoTrader:
         mode = "Paper Trading" if self.paper_trading else "實盤交易"
         tf_label = "60分K (含夜盤)" if self.timeframe == "60min" else "5分K (含夜盤)"
         if not self.dry_run:
+            cum_pnl = self._safe_get_balance()
             notifier.notify_system(
                 "系統啟動",
-                f"策略: {self.engine.strategy_name}\n週期: {tf_label}\n模式: {mode}",
+                f"策略: {self.engine.strategy_name}\n週期: {tf_label}\n模式: {mode}\n累積損益: {cum_pnl:+,.0f} TWD",
             )
 
         if run_once:
@@ -289,8 +300,10 @@ class AutoTrader:
                 - tax_cash
             )
 
+            updated_balance = self._update_balance(pnl_cash)
+            cum_str = f" | 累積: {updated_balance:+,.0f} TWD" if updated_balance is not None else ""
             pnl_emoji = "💰" if pnl_cash > 0 else "💸"
-            print(f"   {pnl_emoji} 平倉: {dir_text} @ {exit_price:.0f} | 損益: {pnl_cash:+,.0f} TWD")
+            print(f"   {pnl_emoji} 平倉: {dir_text} @ {exit_price:.0f} | 損益: {pnl_cash:+,.0f} TWD{cum_str}")
 
             notifier.notify_trade(
                 "CLOSE",
@@ -299,6 +312,7 @@ class AutoTrader:
                 f"損益: {pnl_cash:+,.0f} TWD (點數: {pnl_points:+.0f})",
                 strategy_name=self.engine.strategy_name,
                 paper_trading=self.paper_trading,
+                cumulative_pnl=updated_balance,
             )
 
             self.current_position = 0
@@ -348,6 +362,92 @@ class AutoTrader:
 
         return pos
 
+    @staticmethod
+    def _atomic_write_json(path: str, data: dict):
+        """以暫存檔 + fsync + replace 原子寫入 JSON，避免中斷損毀檔案。"""
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def _init_balance_file(self):
+        """初始化 logs/balance.json；若已有檔案則驗證格式，損毀時保留原檔不歸零。"""
+        with self._balance_lock:
+            try:
+                if not os.path.exists(self.balance_path):
+                    self._atomic_write_json(
+                        self.balance_path,
+                        {"equity": 0.0, "total_trades": 0, "last_update": ""},
+                    )
+                    self._cached_balance = 0.0
+                else:
+                    with open(self.balance_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    self._cached_balance = float(data.get("equity", 0.0))
+            except Exception as e:
+                print(f"[AutoTrader] ⚠️ 檢查/初始化餘額檔失敗 ({self.balance_path})，保留原檔不歸零: {e}")
+
+    def _get_balance(self) -> float:
+        """讀取累積損益（檔案不存在時回傳 0.0；格式損毀時拋出例外以保護歷史餘額）。"""
+        if not os.path.exists(self.balance_path):
+            return 0.0
+        with open(self.balance_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return float(data.get("equity", 0.0))
+
+    def _safe_get_balance(self) -> float:
+        """安全讀取累積損益，若讀取失敗則回傳快取值。"""
+        try:
+            with self._balance_lock:
+                self._cached_balance = self._get_balance()
+            return self._cached_balance
+        except Exception:
+            return self._cached_balance
+
+    def _update_balance(self, pnl: float) -> Optional[float]:
+        """平倉後累加已實現損益並原子寫入 logs/balance.json。"""
+        if self.dry_run:
+            return None
+        with self._balance_lock:
+            try:
+                if os.path.exists(self.balance_path):
+                    with open(self.balance_path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                else:
+                    data = {}
+            except Exception as e:
+                print(f"[AutoTrader] ❌ 讀取餘額檔失敗，中止寫入以保護歷史餘額不被歸零: {e}")
+                return None
+
+            new_equity = float(data.get("equity", 0.0)) + float(pnl)
+            total_trades = int(data.get("total_trades", 0)) + 1
+            try:
+                self._atomic_write_json(
+                    self.balance_path,
+                    {
+                        "equity": new_equity,
+                        "total_trades": total_trades,
+                        "last_update": datetime.now().isoformat(),
+                    },
+                )
+                self._cached_balance = new_equity
+                return new_equity
+            except Exception as e:
+                print(f"[AutoTrader] ⚠️ 寫入餘額檔失敗: {e}")
+                return None
+
     def _save_position(self):
         state = {
             "direction": self.current_position,
@@ -355,11 +455,8 @@ class AutoTrader:
             "strategy": self.engine.strategy_name,
             "updated_at": datetime.now().isoformat(),
         }
-        tmp_path = self.state_path + ".tmp"
         try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, self.state_path)
+            self._atomic_write_json(self.state_path, state)
         except Exception as e:
             print(f"[AutoTrader] ⚠️ 儲存持倉狀態失敗: {e}")
 
@@ -392,7 +489,8 @@ class AutoTrader:
         summary = self.risk_mgr.get_daily_summary()
         print(
             f"   ⏰ {now} | 持倉: {pos_text.get(self.current_position, '未知')} | "
-            f"今日 PnL: {summary['daily_pnl']:+,.0f} | 交易: {summary['daily_trades']} 筆"
+            f"今日 PnL: {summary['daily_pnl']:+,.0f} | 累積 PnL: {self._cached_balance:+,.0f} | "
+            f"交易: {summary['daily_trades']} 筆"
         )
 
 

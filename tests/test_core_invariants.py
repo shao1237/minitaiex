@@ -319,6 +319,79 @@ class TestCoreInvariants(unittest.TestCase):
         self.assertAlmostEqual(adj.loc[idx[1], "Close"] - adj.loc[idx[1], "Open"], 50.0)
         self.assertAlmostEqual(adj.loc[idx[2], "Close"], 22720.0)
 
+    def test_balance_persistence_and_telegram_notification(self):
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(config, "LOG_DIR", tmpdir), \
+             patch("core.notifier.send_message", return_value=True) as mock_send:
+            mock_broker = MagicMock()
+            mock_broker.place_order.side_effect = [
+                {"success": True, "order_id": "P1", "price": 45200.0, "msg": "ok"},
+                {"success": True, "order_id": "P2", "price": 45100.0, "msg": "ok"},
+            ]
+            with patch("auto_trader.BrokerAPI", return_value=mock_broker):
+                trader = AutoTrader(paper_trading=True)
+                balance_path = os.path.join(tmpdir, "balance.json")
+                self.assertTrue(os.path.exists(balance_path))
+
+                # 第一筆：做多 45000 -> 45200 平倉
+                trader.current_position = 1
+                trader.entry_price = 45000.0
+                ok1, pnl1 = trader._close_position(45200.0)
+                self.assertTrue(ok1)
+
+                # 模擬重啟：重新建立 AutoTrader 後再平倉第二筆（做空 45000 -> 45100 虧損）
+                trader2 = AutoTrader(paper_trading=True)
+                self.assertAlmostEqual(trader2._cached_balance, pnl1, places=6)
+                trader2.current_position = -1
+                trader2.entry_price = 45000.0
+                ok2, pnl2 = trader2._close_position(45100.0)
+                self.assertTrue(ok2)
+
+                with open(balance_path, "r", encoding="utf-8") as f:
+                    bal = json.load(f)
+                expected_total = pnl1 + pnl2
+                self.assertAlmostEqual(bal["equity"], expected_total, places=6)
+                self.assertEqual(bal["total_trades"], 2)
+
+                last_msg = mock_send.call_args[0][0]
+                self.assertIn("累積損益", last_msg)
+                self.assertIn(f"{expected_total:+,.0f} TWD", last_msg)
+
+    def test_balance_corrupt_file_protection_and_dry_run(self):
+        # 1. dry_run 不應建立 balance.json
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(config, "LOG_DIR", tmpdir), \
+             patch("auto_trader.BrokerAPI", return_value=MagicMock()):
+            AutoTrader(paper_trading=True, dry_run=True)
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "balance.json")))
+
+        # 2. balance.json 損毀時必須保留原檔不歸零
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(config, "LOG_DIR", tmpdir), \
+             patch("core.notifier.send_message", return_value=True) as mock_send:
+            balance_path = os.path.join(tmpdir, "balance.json")
+            with open(balance_path, "w", encoding="utf-8") as f:
+                f.write("{corrupt")
+
+            mock_broker = MagicMock()
+            mock_broker.place_order.return_value = {
+                "success": True,
+                "order_id": "P1",
+                "price": 45200.0,
+                "msg": "ok",
+            }
+            with patch("auto_trader.BrokerAPI", return_value=mock_broker):
+                trader = AutoTrader(paper_trading=True)
+                trader.current_position = 1
+                trader.entry_price = 45000.0
+                ok, _ = trader._close_position(45200.0)
+                self.assertTrue(ok)
+
+            with open(balance_path, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{corrupt")
+            last_msg = mock_send.call_args[0][0]
+            self.assertNotIn("累積損益", last_msg)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCoreInvariants)
