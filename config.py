@@ -30,7 +30,7 @@ SHIOAJI_SIMULATION = os.getenv("SHIOAJI_SIMULATION", os.getenv("SIMULATION", "Tr
 # ═══════════════════════════════════════════════════════════════
 # Telegram 通知
 # ═══════════════════════════════════════════════════════════════
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", os.getenv("TELEGRAM_BOT_TOKEN", ""))
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
 # ═══════════════════════════════════════════════════════════════

@@ -392,6 +392,19 @@ class TestCoreInvariants(unittest.TestCase):
             last_msg = mock_send.call_args[0][0]
             self.assertNotIn("累積損益", last_msg)
 
+    def test_broker_resolve_futures_contract_mxf_mtx_alias(self):
+        mtx_group = SimpleNamespace(MXFR1=SimpleNamespace(code="MXFR1"))
+        api_v2 = SimpleNamespace(contracts=SimpleNamespace(Futures={"MTX": mtx_group}))
+        resolved = BrokerAPI._resolve_futures_contract(api_v2, "MXF")
+        self.assertIsNotNone(resolved)
+        self.assertEqual(resolved.code, "MXFR1")
+
+        tmf_group = SimpleNamespace(TMFR1=SimpleNamespace(code="TMFR1"))
+        api_v1 = SimpleNamespace(Contracts=SimpleNamespace(Futures={"TMF": tmf_group}))
+        resolved_tmf = BrokerAPI._resolve_futures_contract(api_v1, "TMF")
+        self.assertIsNotNone(resolved_tmf)
+        self.assertEqual(resolved_tmf.code, "TMFR1")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestCoreInvariants)

@@ -67,7 +67,7 @@ class BrokerAPI:
             self.api.login(
                 api_key=config.SHIOAJI_API_KEY,
                 secret_key=config.SHIOAJI_SECRET_KEY,
-                contracts_timeout=10000,
+                receive_window=60000,
             )
 
             # 啟用憑證（僅實盤下單必要）
@@ -78,9 +78,10 @@ class BrokerAPI:
                     person_id=config.SHIOAJI_PERSON_ID,
                 )
 
-            # 取得小台近月連續合約（MXFR1）
-            futures_group = self.api.Contracts.Futures[config.FUTURES_CODE]
-            self.contract = getattr(futures_group, f"{config.FUTURES_CODE}R1")
+            # 取得近月連續合約（支援 Shioaji contracts v2 / Contracts v1 與小台 MXF/MTX 群組）
+            self.contract = self._resolve_futures_contract(self.api, config.FUTURES_CODE)
+            if self.contract is None:
+                raise KeyError(f"找不到 {config.FUTURES_CODE} 近月期貨合約")
             self.connected = True
 
             mode_text = "🧪 模擬環境 (Simulation)" if use_sim else "🔥 實盤環境 (Live)"
@@ -95,6 +96,53 @@ class BrokerAPI:
                 self.connected = True
                 return True
             return False
+
+    @staticmethod
+    def _lookup_in_container(container, key: str):
+        if container is None:
+            return None
+        try:
+            item = container[key]
+            if item is not None:
+                return item
+        except Exception:
+            pass
+        try:
+            item = getattr(container, key, None)
+            if item is not None and not callable(item):
+                return item
+        except Exception:
+            pass
+        return None
+
+    @classmethod
+    def _resolve_futures_contract(cls, api, futures_code: str):
+        """解析 Shioaji 期貨近月合約（相容 contracts v2 / Contracts v1 與 MXF/MTX 群組別名）。"""
+        code_upper = str(futures_code or "MXF").strip().upper()
+        group_keys = ["MXF", "MTX"] if code_upper in ("MXF", "MTX") else [code_upper]
+        cand_syms = ["MXFR1", "MTXR1"] if code_upper in ("MXF", "MTX") else [f"{code_upper}R1"]
+
+        containers = []
+        for root_attr in ("contracts", "Contracts"):
+            root = getattr(api, root_attr, None)
+            futures = getattr(root, "Futures", None) if root is not None else None
+            if futures is not None:
+                containers.append(futures)
+
+        for futures in containers:
+            for gk in group_keys:
+                grp = cls._lookup_in_container(futures, gk)
+                if grp is None:
+                    continue
+                for sym in cand_syms:
+                    c = cls._lookup_in_container(grp, sym)
+                    if c is not None:
+                        return c
+            for sym in cand_syms:
+                c = cls._lookup_in_container(futures, sym)
+                if c is not None:
+                    return c
+        return None
 
     def disconnect(self):
         """斷開連線。"""
@@ -458,7 +506,8 @@ class BrokerAPI:
             if not positions:
                 return _EMPTY.copy()
 
-            futures_code = getattr(config, "FUTURES_CODE", "MXF")
+            futures_code = str(getattr(config, "FUTURES_CODE", "MXF") or "MXF").upper()
+            match_prefixes = ("MXF", "MTX") if futures_code in ("MXF", "MTX") else (futures_code,)
             matched_codes = []
             net_signed = 0
             long_qty = 0
@@ -467,8 +516,8 @@ class BrokerAPI:
             short_notional = 0.0
 
             for pos in positions:
-                code = str(getattr(pos, "code", "") or "")
-                if futures_code not in code:
+                code = str(getattr(pos, "code", "") or "").upper()
+                if not any(p in code for p in match_prefixes):
                     continue
                 quantity = int(getattr(pos, "quantity", 0) or 0)
                 if quantity <= 0:

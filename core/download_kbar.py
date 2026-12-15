@@ -62,7 +62,7 @@ def _login() -> sj.Shioaji:
     api.login(
         api_key=api_key,
         secret_key=secret_key,
-        contracts_timeout=10000,
+        receive_window=60000,
     )
     print(f"✅ Shioaji 登入成功（模擬環境）")
     return api
